@@ -6,7 +6,9 @@ from datetime import datetime, timezone
 
 import joblib
 import numpy as np
+import pandas as pd
 import shap
+from lightgbm import LGBMClassifier
 
 from app.data import fetch_ohlcv
 from app.features import FEATURE_COLS, FEATURE_LABELS, HORIZON, build_features
@@ -67,6 +69,68 @@ class Predictor:
                 "trainStart": self.meta.get("train_start"),
                 "trainEnd": self.meta.get("train_end"),
                 "trainedRows": self.meta.get("trained_rows"),
+            },
+        }
+
+    def history(self, days: int = 90) -> dict:
+        """直近days営業日の「予測確率 vs 実際に+5%到達したか」の記録を返す。
+
+        重要: 本番モデルは全期間で学習済み(直近はin-sample)なので、そのまま使うと
+        丸暗記で的中率が水増しされる。ここでは評価ウィンドウより前のデータだけで
+        学習し直したモデルで予測する out-of-sample 評価にして、正直な実績を出す。
+        直近HORIZON営業日は5日後リターンが未確定のため pending。"""
+        df = fetch_ohlcv(period="3y")
+        feats = build_features(df).dropna(subset=FEATURE_COLS)
+        dates = feats.index
+        close = df["close"].reindex(dates)
+        fwd = (df["close"].shift(-HORIZON) / df["close"] - 1).reindex(dates)
+        y = (fwd.values >= 0.05).astype(float)  # NaN由来はFalse扱いだが下でpending除外
+
+        n = len(dates)
+        split = max(60, n - days)  # 評価ウィンドウ = 直近days
+        # 学習: split より前、かつ5日後リターンが確定している行のみ
+        train_idx = [i for i in range(split) if not pd.isna(fwd.iloc[i])]
+        Xtr = feats[self.features].values[train_idx]
+        ytr = y[train_idx]
+        oos_model = LGBMClassifier(
+            n_estimators=400, num_leaves=31, max_depth=6, learning_rate=0.03,
+            subsample=0.8, colsample_bytree=0.8, reg_lambda=1.0,
+            class_weight="balanced", random_state=0, n_jobs=-1, verbose=-1,
+        ).fit(Xtr, ytr)
+
+        proba = np.full(n, np.nan)
+        proba[split:] = oos_model.predict_proba(feats[self.features].values[split:])[:, 1]
+
+        rows = []
+        for i in range(split, n):
+            p = float(proba[i])
+            fr = fwd.iloc[i]
+            pending = bool(pd.isna(fr))
+            actual_up = None if pending else int(fr >= 0.05)
+            correct = None if pending else bool((p >= 0.5) == (actual_up == 1))
+            rows.append({
+                "date": dates[i].strftime("%Y-%m-%d"),
+                "price": round(float(close.iloc[i]), 2),
+                "probability": round(p, 4),
+                "futureRet5d": None if pending else round(float(fr), 4),
+                "actualUp": actual_up,
+                "correct": correct,
+            })
+
+        ev = [r for r in rows if r["correct"] is not None]
+        acc = round(sum(r["correct"] for r in ev) / len(ev), 4) if ev else None
+        buy = [r for r in ev if r["probability"] >= 0.65]
+        buy_hit = round(sum(r["actualUp"] for r in buy) / len(buy), 4) if buy else None
+        pos = [r for r in ev if r["actualUp"] == 1]
+        return {
+            "history": rows[::-1],  # 新しい順
+            "summary": {
+                "evaluated": len(ev),
+                "accuracy": acc,
+                "buySignals": len(buy),
+                "buyHitRate": buy_hit,
+                "baseRate": round(len(pos) / len(ev), 4) if ev else None,
+                "pending": sum(1 for r in rows if r["correct"] is None),
             },
         }
 

@@ -67,6 +67,14 @@ def predict():
         raise HTTPException(status_code=502, detail=f"prediction failed: {e}")
 
 
+@app.get("/history")
+def history(days: int = 90):
+    try:
+        return get_predictor().history(days=max(10, min(days, 250)))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"history failed: {e}")
+
+
 @app.get("/")
 def root():
-    return {"service": "Nissan AI Prediction API", "endpoints": ["/health", "/predict"]}
+    return {"service": "Nissan AI Prediction API", "endpoints": ["/health", "/predict", "/history"]}
