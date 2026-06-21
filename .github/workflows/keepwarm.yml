@@ -1,0 +1,17 @@
+name: keep-warm
+
+# Render 無料枠は無操作15分でスリープする。定期的に /health を叩いて起こしておくことで
+# Webアプリ側のコールドスタート(端末間で結果がブレる原因)を防ぐ。
+on:
+  schedule:
+    - cron: "*/10 * * * *" # 約10分ごと(GitHub側で多少遅延あり)
+  workflow_dispatch: {}
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Render /health
+        run: |
+          curl -s -m 90 -o /dev/null -w "health: %{http_code}\n" \
+            https://nissan-prediction-api.onrender.com/health || true
